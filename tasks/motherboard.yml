@@ -1,0 +1,15 @@
+---
+- name: Информация о материнской плате
+  ansible.builtin.shell:
+    cmd: dmidecode -t baseboard 2>/dev/null | grep -E "Manufacturer|Product Name|Version|Serial Number" | sed 's/^[ \t]*//'
+  register: dmidecode_mobo
+  changed_when: false
+  ignore_errors: true
+
+- name: Парсинг материнской платы
+  ansible.builtin.set_fact:
+    motherboard_info:
+      manufacturer: "{{ (dmidecode_mobo.stdout | regex_findall('Manufacturer:\\s*(.+)') | first) | default('N/A') }}"
+      product: "{{ (dmidecode_mobo.stdout | regex_findall('Product Name:\\s*(.+)') | first) | default('N/A') }}"
+      version: "{{ (dmidecode_mobo.stdout | regex_findall('Version:\\s*(.+)') | first) | default('N/A') }}"
+      serial: "{{ (dmidecode_mobo.stdout | regex_findall('Serial Number:\\s*(.+)') | first) | default('N/A') }}"

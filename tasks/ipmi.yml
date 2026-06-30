@@ -1,0 +1,180 @@
+---
+# ============================================
+# СБОР ИНФОРМАЦИИ ЧЕРЕЗ IPMI
+# ============================================
+
+- name: Проверка наличия ipmitool
+  ansible.builtin.command:
+    cmd: which ipmitool
+  register: ipmitool_check
+  changed_when: false
+  ignore_errors: true
+
+- name: Сбор информации о BMC
+  ansible.builtin.shell:
+    cmd: ipmitool mc info 2>/dev/null | grep -E "Device ID|Manufacturer|Firmware Revision|IPMI Version" | sed 's/^[ \t]*//'
+  register: bmc_info
+  changed_when: false
+  ignore_errors: true
+  when: ipmitool_check.rc == 0
+
+- name: Парсинг BMC информации
+  ansible.builtin.set_fact:
+    bmc_device_id: "{{ (bmc_info.stdout | regex_findall('Device ID\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    bmc_manufacturer: "{{ (bmc_info.stdout | regex_findall('Manufacturer\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    bmc_firmware: "{{ (bmc_info.stdout | regex_findall('Firmware Revision\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    bmc_ipmi_version: "{{ (bmc_info.stdout | regex_findall('IPMI Version\\s+:\\s+(.+)') | first) | default('N/A') }}"
+  when: ipmitool_check.rc == 0
+
+- name: Сбор FRU информации
+  ansible.builtin.shell:
+    cmd: ipmitool fru print 2>/dev/null
+  register: fru_info
+  changed_when: false
+  ignore_errors: true
+  when: ipmitool_check.rc == 0
+
+- name: Парсинг FRU - Chassis
+  ansible.builtin.set_fact:
+    fru_chassis_type: "{{ (fru_info.stdout | regex_findall('Chassis Type\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_chassis_serial: "{{ (fru_info.stdout | regex_findall('Chassis Serial\\s+:\\s+(.+)') | first) | default('N/A') }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Парсинг FRU - Board
+  ansible.builtin.set_fact:
+    fru_board_mfg: "{{ (fru_info.stdout | regex_findall('Board Mfg\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_board_product: "{{ (fru_info.stdout | regex_findall('Board Product\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_board_serial: "{{ (fru_info.stdout | regex_findall('Board Serial\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_board_part: "{{ (fru_info.stdout | regex_findall('Board Part Number\\s+:\\s+(.+)') | first) | default('N/A') }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Парсинг FRU - Product
+  ansible.builtin.set_fact:
+    fru_product_manufacturer: "{{ (fru_info.stdout | regex_findall('Product Manufacturer\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_product_name: "{{ (fru_info.stdout | regex_findall('Product Name\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_product_part: "{{ (fru_info.stdout | regex_findall('Product Part Number\\s+:\\s+(.+)') | first) | default('N/A') }}"
+    fru_product_serial: "{{ (fru_info.stdout | regex_findall('Product Serial\\s+:\\s+(.+)') | first) | default('N/A') }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Разбор FRU - CPU блоков
+  ansible.builtin.set_fact:
+    fru_cpu_blocks: "{{ fru_info.stdout.split('FRU Device Description : CPU') | select('search', 'Product Manufacturer') | list }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Парсинг FRU - CPU
+  ansible.builtin.set_fact:
+    fru_cpus: "{{ fru_cpus | default([]) + [fru_cpu] }}"
+  loop: "{{ fru_cpu_blocks | default([]) }}"
+  vars:
+    fru_cpu:
+      description: "CPU {{ item | regex_findall('FRU Device Description : CPU\\s+(\\d+)') | first | default('N/A') }}"
+      manufacturer: "{{ item | regex_findall('Product Manufacturer\\s+:\\s+(.+)') | first | default('N/A') }}"
+      name: "{{ item | regex_findall('Product Name\\s+:\\s+(.+)') | first | default('N/A') | trim }}"
+  when: fru_cpu_blocks | length > 0
+
+- name: Разбор FRU - DIMM блоков
+  ansible.builtin.set_fact:
+    fru_dimm_blocks: "{{ fru_info.stdout.split('FRU Device Description : CPU') | select('search', 'Memory Type') | list }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Парсинг FRU - DIMM
+  ansible.builtin.set_fact:
+    fru_dimms: "{{ fru_dimms | default([]) + [fru_dimm] }}"
+  loop: "{{ fru_dimm_blocks | default([]) }}"
+  vars:
+    fru_dimm:
+      description: "{{ item | regex_findall('FRU Device Description\\s+:\\s+(.+)') | first | default('N/A') }}"
+      memory_type: "{{ item | regex_findall('Memory Type\\s+:\\s+(.+)') | first | default('N/A') }}"
+      capacity: "{{ item | regex_findall('SDRAM Capacity\\s+:\\s+(.+)') | first | default('N/A') }}"
+      memory_size: "{{ item | regex_findall('Memory size\\s+:\\s+(.+)') | first | default('N/A') }}"
+      manufacturer: "{{ item | regex_findall('Manufacturer\\s+:\\s+(.+)') | first | default('N/A') }}"
+      part_number: "{{ item | regex_findall('Part Number\\s+:\\s+(.+)') | first | default('N/A') }}"
+      serial: "{{ item | regex_findall('Serial Number\\s+:\\s+(.+)') | first | default('N/A') }}"
+      ranks: "{{ item | regex_findall('Number of Ranks\\s+:\\s+(.+)') | first | default('N/A') }}"
+      error_correction: "{{ item | regex_findall('Error Detect/Cor\\s+:\\s+(.+)') | first | default('N/A') }}"
+  when: fru_dimm_blocks | length > 0
+
+- name: Парсинг FRU - BMC и BIOS
+  ansible.builtin.set_fact:
+    fru_bmc_manufacturer: "{{ (fru_info.stdout | regex_findall('FRU Device Description : BMC CONTROLLER.*?Product Manufacturer\\s+:\\s+(.+)', '\\1') | first) | default('N/A') }}"
+    fru_bmc_name: "{{ (fru_info.stdout | regex_findall('FRU Device Description : BMC CONTROLLER.*?Product Name\\s+:\\s+(.+)', '\\1') | first) | default('N/A') }}"
+    fru_bmc_version: "{{ (fru_info.stdout | regex_findall('FRU Device Description : BMC CONTROLLER.*?Product Part Number\\s+:\\s+(.+)', '\\1') | first) | default('N/A') }}"
+    fru_bios_version: "{{ (fru_info.stdout | regex_findall('FRU Device Description : MB BIOS.*?Product Version\\s+:\\s+(.+)', '\\1') | first) | default('N/A') }}"
+    fru_bios_name: "{{ (fru_info.stdout | regex_findall('FRU Device Description : MB BIOS.*?Product Name\\s+:\\s+(.+)', '\\1') | first) | default('N/A') }}"
+  when: ipmitool_check.rc == 0 and fru_info.stdout | length > 0
+
+- name: Формирование IPMI информации
+  ansible.builtin.set_fact:
+    ipmi_info:
+      available: "{{ ipmitool_check.rc == 0 }}"
+      bmc:
+        device_id: "{{ bmc_device_id | default('N/A') }}"
+        manufacturer: "{{ bmc_manufacturer | default('N/A') }}"
+        firmware_revision: "{{ bmc_firmware | default('N/A') }}"
+        ipmi_version: "{{ bmc_ipmi_version | default('N/A') }}"
+      fru:
+        chassis:
+          type: "{{ fru_chassis_type | default('N/A') }}"
+          serial: "{{ fru_chassis_serial | default('N/A') }}"
+        board:
+          manufacturer: "{{ fru_board_mfg | default('N/A') }}"
+          product: "{{ fru_board_product | default('N/A') }}"
+          serial: "{{ fru_board_serial | default('N/A') }}"
+          part_number: "{{ fru_board_part | default('N/A') }}"
+        product:
+          manufacturer: "{{ fru_product_manufacturer | default('N/A') }}"
+          name: "{{ fru_product_name | default('N/A') }}"
+          part_number: "{{ fru_product_part | default('N/A') }}"
+          serial: "{{ fru_product_serial | default('N/A') }}"
+        cpus: "{{ fru_cpus | default([]) }}"
+        dimms: "{{ fru_dimms | default([]) }}"
+        bmc:
+          manufacturer: "{{ fru_bmc_manufacturer | default('N/A') }}"
+          name: "{{ fru_bmc_name | default('N/A') }}"
+          version: "{{ fru_bmc_version | default('N/A') }}"
+        bios:
+          name: "{{ fru_bios_name | default('N/A') }}"
+          version: "{{ fru_bios_version | default('N/A') }}"
+
+- name: Вывод информации через IPMI
+  ansible.builtin.debug:
+    msg:
+      - "=== IPMI ==="
+      - "Доступен: {{ 'Да' if ipmi_info.available else 'Нет' }}"
+      - ""
+      - "=== BMC ==="
+      - "Device ID: {{ ipmi_info.bmc.device_id }}"
+      - "Manufacturer: {{ ipmi_info.bmc.manufacturer }}"
+      - "Firmware: {{ ipmi_info.bmc.firmware_revision }}"
+      - "IPMI Version: {{ ipmi_info.bmc.ipmi_version }}"
+      - ""
+      - "=== FRU - CHASSIS ==="
+      - "Type: {{ ipmi_info.fru.chassis.type }}"
+      - "Serial: {{ ipmi_info.fru.chassis.serial }}"
+      - ""
+      - "=== FRU - BOARD ==="
+      - "Manufacturer: {{ ipmi_info.fru.board.manufacturer }}"
+      - "Product: {{ ipmi_info.fru.board.product }}"
+      - "Serial: {{ ipmi_info.fru.board.serial }}"
+      - "Part Number: {{ ipmi_info.fru.board.part_number }}"
+      - ""
+      - "=== FRU - PRODUCT ==="
+      - "Manufacturer: {{ ipmi_info.fru.product.manufacturer }}"
+      - "Name: {{ ipmi_info.fru.product.name }}"
+      - "Part Number: {{ ipmi_info.fru.product.part_number }}"
+      - "Serial: {{ ipmi_info.fru.product.serial }}"
+      - ""
+      - "=== FRU - CPUs ==="
+      - "{{ ipmi_info.fru.cpus | to_nice_yaml }}"
+      - ""
+      - "=== FRU - DIMMs ==="
+      - "{{ ipmi_info.fru.dimms | to_nice_yaml }}"
+      - ""
+      - "=== FRU - BMC ==="
+      - "Manufacturer: {{ ipmi_info.fru.bmc.manufacturer }}"
+      - "Name: {{ ipmi_info.fru.bmc.name }}"
+      - "Version: {{ ipmi_info.fru.bmc.version }}"
+      - ""
+      - "=== FRU - BIOS ==="
+      - "Name: {{ ipmi_info.fru.bios.name }}"
+      - "Version: {{ ipmi_info.fru.bios.version }}"

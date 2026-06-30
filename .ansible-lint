@@ -1,0 +1,11 @@
+skip_list:
+  - 'fqcn-builtins'
+  - yaml[line-length]
+  - 'no-changed-when'
+  - 'no-free-form'
+  - name[missing]
+  - name[play]
+  - name[casing]
+  - yaml[comments]
+  - yaml[commas]
+  - yaml[trailing-spaces]

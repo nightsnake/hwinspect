@@ -1,0 +1,9 @@
+---
+- name: Сбор детальных фактов о железе сервера
+  hosts: all
+  gather_facts: yes
+  become: yes
+  
+  tasks:
+    - name: Импорт основных задач
+      ansible.builtin.import_tasks: tasks/main.yml

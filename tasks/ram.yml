@@ -1,0 +1,98 @@
+---
+# ============================================
+# СБОР ИНФОРМАЦИИ О RAM
+# ============================================
+
+- name: Получение информации о RAM через dmidecode
+  ansible.builtin.shell:
+    cmd: |
+      dmidecode -t memory 2>/dev/null | awk '
+        BEGIN { count=0; module=""; }
+        /Memory Device/ {
+          if (module != "") {
+            print "===MODULE_START===";
+            print module;
+            print "===MODULE_END===";
+            module="";
+          }
+          count++;
+        }
+        /Locator:/ { module = module "\n" $0; }
+        /Size:/ { 
+          if ($0 !~ /No Module/ && $0 !~ /Installed/ && $0 !~ /Not Installed/) {
+            module = module "\n" $0;
+          }
+        }
+        /Type:/ { if ($0 !~ /Error/ && $0 !~ /Unknown/) module = module "\n" $0; }
+        /Speed:/ { if ($0 !~ /Unknown/) module = module "\n" $0; }
+        /Manufacturer:/ { if ($0 !~ /Not Specified/) module = module "\n" $0; }
+        /Part Number:/ { if ($0 !~ /Not Specified/ && $0 !~ /No Module/) module = module "\n" $0; }
+        /Serial Number:/ { if ($0 !~ /Not Specified/ && $0 !~ /No Module/) module = module "\n" $0; }
+        /Rank:/ { if ($0 !~ /Unknown/) module = module "\n" $0; }
+        /Configured Memory Speed:/ { if ($0 !~ /Unknown/) module = module "\n" $0; }
+        /Form Factor:/ { module = module "\n" $0; }
+        END {
+          if (module != "") {
+            print "===MODULE_START===";
+            print module;
+            print "===MODULE_END===";
+          }
+        }
+      '
+  register: dmidecode_ram
+  changed_when: false
+  ignore_errors: true
+
+- name: Разбор RAM на блоки
+  ansible.builtin.set_fact:
+    ram_blocks: "{{ dmidecode_ram.stdout.split('===MODULE_END===') | select('search', '===MODULE_START===') | list }}"
+  when: dmidecode_ram.stdout | length > 0
+
+- name: Парсинг RAM модулей
+  ansible.builtin.set_fact:
+    ram_slots: "{{ ram_slots | default([]) + [ram_module] }}"
+  loop: "{{ ram_blocks | default([]) }}"
+  vars:
+    ram_module:
+      locator: "{{ (item | regex_findall('Locator:\\s*(.+)') | first) | default('N/A') | trim }}"
+      size: "{{ (item | regex_findall('Size:\\s*(.+)') | first) | default('N/A') | trim }}"
+      type: "{{ (item | regex_findall('Type:\\s*(.+)') | first) | default('N/A') | trim }}"
+      speed: "{{ (item | regex_findall('Speed:\\s*(.+)') | first) | default('N/A') | trim }}"
+      configured_speed: "{{ (item | regex_findall('Configured Memory Speed:\\s*(.+)') | first) | default('N/A') | trim }}"
+      manufacturer: "{{ (item | regex_findall('Manufacturer:\\s*(.+)') | first) | default('N/A') | trim }}"
+      part_number: "{{ (item | regex_findall('Part Number:\\s*(.+)') | first) | default('N/A') | trim }}"
+      serial: "{{ (item | regex_findall('Serial Number:\\s*(.+)') | first) | default('N/A') | trim }}"
+      rank: "{{ (item | regex_findall('Rank:\\s*(.+)') | first) | default('N/A') | trim }}"
+      form_factor: "{{ (item | regex_findall('Form Factor:\\s*(.+)') | first) | default('N/A') | trim }}"
+      occupied: "{{ 'Yes' if ((item | regex_findall('Size:\\s*(.+)') | first) | default('N/A') | trim) not in ['N/A', 'No Module Installed', '[Empty]', 'Not Installed', ''] else 'No' }}"
+  when: ram_blocks | length > 0
+
+- name: Фильтрация занятых слотов
+  ansible.builtin.set_fact:
+    ram_occupied: "{{ ram_slots | default([]) | selectattr('occupied', 'equalto', 'Yes') | list }}"
+  when: ram_slots | length > 0
+
+- name: Подсчет RAM
+  ansible.builtin.set_fact:
+    ram_total_slots: "{{ ram_slots | length }}"
+    ram_occupied_count: "{{ ram_occupied | length }}"
+    ram_total_size_mb: "{{ ram_occupied | map(attribute='size') | map('regex_replace', ' MB', '') | map('regex_replace', ' GB', '000') | map('int') | sum }}"
+  when: ram_slots | length > 0
+
+- name: Формирование информации о RAM
+  ansible.builtin.set_fact:
+    ram_info:
+      total_slots: "{{ ram_total_slots | default(0) }}"
+      occupied_slots: "{{ ram_occupied_count | default(0) }}"
+      total_size_mb: "{{ ram_total_size_mb | default(0) }}"
+      slots: "{{ ram_slots | default([]) }}"
+
+- name: Вывод информации о RAM
+  ansible.builtin.debug:
+    msg:
+      - "=== ОПЕРАТИВНАЯ ПАМЯТЬ ==="
+      - "Всего слотов: {{ ram_info.total_slots }}"
+      - "Занято слотов: {{ ram_info.occupied_slots }}"
+      - "Общий объем: {{ ram_info.total_size_mb }} MB"
+      - "Слоты:"
+      - "{{ ram_info.slots | to_nice_yaml }}"

@@ -1,0 +1,351 @@
+---
+# ============================================
+# 1. ОПРЕДЕЛЕНИЕ НАЛИЧИЯ И ТИПА RAID КОНТРОЛЛЕРА
+# ============================================
+- name: Поиск RAID контроллеров
+  ansible.builtin.shell:
+    cmd: lspci 2>/dev/null | grep -i raid
+  register: raid_check
+  changed_when: false
+  ignore_errors: true
+
+- name: Определение наличия RAID
+  ansible.builtin.set_fact:
+    raid_present: "{{ raid_check.stdout_lines | length > 0 }}"
+
+- name: Определение типа RAID
+  ansible.builtin.set_fact:
+    raid_type: "{{ 'hp' if raid_check.stdout | regex_search('Smart') else 'dell' if raid_check.stdout | regex_search('PERC') else 'lsi' if raid_check.stdout | regex_search('MegaRAID') else 'adaptec' if raid_check.stdout | regex_search('Adaptec') else 'unknown' }}"
+  when: raid_present
+
+# ============================================
+# 2. ВЕТКА: ЕСТЬ RAID КОНТРОЛЛЕР (HP)
+# ============================================
+- block:
+    - name: "==> РАЗДЕЛ: HP SMARTARRAY RAID =="
+      ansible.builtin.debug:
+        msg: "Обнаружен HP SmartArray RAID контроллер"
+
+    - name: Проверка наличия ssacli
+      ansible.builtin.command:
+        cmd: which ssacli
+      register: ssacli_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: Проверка наличия hpssacli
+      ansible.builtin.command:
+        cmd: which hpssacli
+      register: hpssacli_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: Установка переменной с CLI
+      ansible.builtin.set_fact:
+        hp_cli: "{{ 'ssacli' if ssacli_check.rc == 0 else 'hpssacli' if hpssacli_check.rc == 0 else '' }}"
+
+    - name: Получение информации о HP контроллере
+      ansible.builtin.shell:
+        cmd: "{{ hp_cli }} ctrl all show 2>/dev/null"
+      register: hp_controller_show
+      changed_when: false
+      ignore_errors: true
+      when: hp_cli != ""
+
+    - name: Парсинг информации о HP контроллере
+      ansible.builtin.set_fact:
+        hp_controller_model: "{{ hp_controller_show.stdout | regex_findall('(Smart\\s+Array\\s+[a-zA-Z0-9]+)\\s+in\\s+Slot') | first | default('N/A') | trim }}"
+        hp_controller_slot: "{{ hp_controller_show.stdout | regex_findall('Slot\\s+(\\d+)') | first | default('N/A') }}"
+        hp_controller_sn: "{{ hp_controller_show.stdout | regex_findall('sn:\\s*([^\\s)]+)') | first | default('N/A') }}"
+      when: hp_controller_show.stdout | length > 0
+
+    - name: Формирование информации о контроллере
+      ansible.builtin.set_fact:
+        raid_controller_model: "{{ hp_controller_model | default('N/A') }}"
+        raid_controller_slot: "{{ hp_controller_slot | default('N/A') }}"
+        raid_controller_serial: "{{ hp_controller_sn | default('N/A') }}"
+
+    - name: Получение детальной информации о физических дисках HP
+      ansible.builtin.shell:
+        cmd: "{{ hp_cli }} ctrl slot={{ hp_controller_slot }} pd all show detail 2>/dev/null"
+      register: hp_pd_detail
+      changed_when: false
+      ignore_errors: true
+      when: hp_cli != "" and hp_controller_slot != "N/A"
+
+    - name: Парсинг физических дисков HP
+      ansible.builtin.set_fact:
+        hp_physical_disks_parsed: "{{ hp_physical_disks_parsed | default([]) + [hp_physical_disk] }}"
+      loop: "{{ hp_pd_detail.stdout.split('physicaldrive') | select('search', 'Status:') | list }}"
+      vars:
+        hp_physical_disk:
+          id: "{{ item | regex_findall('^physicaldrive\\s+([^\\n]+)') | first | default('N/A') }}"
+          port: "{{ item | regex_findall('Port:\\s+([^\\n]+)') | first | default('N/A') }}"
+          box: "{{ item | regex_findall('Box:\\s+([^\\n]+)') | first | default('N/A') }}"
+          bay: "{{ item | regex_findall('Bay:\\s+([^\\n]+)') | first | default('N/A') }}"
+          status: "{{ item | regex_findall('Status:\\s+([^\\n]+)') | first | default('N/A') }}"
+          drive_type: "{{ item | regex_findall('Drive Type:\\s+([^\\n]+)') | first | default('N/A') }}"
+          interface: "{{ item | regex_findall('Interface Type:\\s+([^\\n]+)') | first | default('N/A') }}"
+          size: "{{ item | regex_findall('Size:\\s+([^\\n]+)') | first | default('N/A') }}"
+          firmware: "{{ item | regex_findall('Firmware Revision:\\s+([^\\n]+)') | first | default('N/A') }}"
+          serial: "{{ item | regex_findall('Serial Number:\\s+([^\\n]+)') | first | default('N/A') }}"
+          model: "{{ item | regex_findall('Model:\\s+([^\\n]+)') | first | default('N/A') }}"
+          temperature: "{{ item | regex_findall('Current Temperature \\(C\\):\\s+([^\\n]+)') | first | default('N/A') }}"
+          exposed_to_os: "{{ item | regex_findall('Drive exposed to OS:\\s+([^\\n]+)') | first | default('N/A') }}"
+      when: hp_pd_detail.stdout | length > 0
+
+    - name: Формирование списка физических дисков HP
+      ansible.builtin.set_fact:
+        physical_disks: "{{ hp_physical_disks_parsed | default([]) }}"
+
+    - name: Получение информации о логических дисках HP
+      ansible.builtin.shell:
+        cmd: "{{ hp_cli }} ctrl slot={{ hp_controller_slot }} ld all show detail 2>/dev/null"
+      register: hp_ld_detail
+      changed_when: false
+      ignore_errors: true
+      when: hp_cli != "" and hp_controller_slot != "N/A"
+
+    - name: Разбор логических дисков HP на блоки
+      ansible.builtin.set_fact:
+        hp_ld_blocks: "{{ hp_ld_detail.stdout.split('Logical Drive:') | select('search', 'Size:') | list }}"
+      when: hp_ld_detail.stdout | length > 0
+
+    - name: Парсинг логических дисков HP
+      ansible.builtin.set_fact:
+        hp_logical_disks_parsed: "{{ hp_logical_disks_parsed | default([]) + [hp_logical_disk] }}"
+      loop: "{{ hp_ld_blocks | default([]) }}"
+      vars:
+        hp_logical_disk:
+          id: "{{ item | regex_findall('^\\s*(\\d+)') | first | default('N/A') }}"
+          size: "{{ item | regex_findall('Size:\\s+([^\\n]+)') | first | default('N/A') }}"
+          raid: "{{ item | regex_findall('Fault Tolerance:\\s+([^\\n]+)') | first | default('N/A') }}"
+          status: "{{ item | regex_findall('Status:\\s+([^\\n]+)') | first | default('N/A') }}"
+          disk_name: "{{ item | regex_findall('Disk Name:\\s+([^\\n]+)') | first | default('N/A') }}"
+          mount_points: "{{ item | regex_findall('Mount Points:\\s+([^\\n]+)') | first | default('N/A') }}"
+          unique_id: "{{ item | regex_findall('Unique Identifier:\\s+([^\\n]+)') | first | default('N/A') }}"
+          label: "{{ item | regex_findall('Logical Drive Label:\\s+([^\\n]+)') | first | default('N/A') }}"
+          drive_type: "{{ item | regex_findall('Drive Type:\\s+([^\\n]+)') | first | default('N/A') }}"
+          caching: "{{ item | regex_findall('Caching:\\s+([^\\n]+)') | first | default('N/A') }}"
+          strip_size: "{{ item | regex_findall('Strip Size:\\s+([^\\n]+)') | first | default('N/A') }}"
+          heads: "{{ item | regex_findall('Heads:\\s+([^\\n]+)') | first | default('N/A') }}"
+          sectors_per_track: "{{ item | regex_findall('Sectors Per Track:\\s+([^\\n]+)') | first | default('N/A') }}"
+          cylinders: "{{ item | regex_findall('Cylinders:\\s+([^\\n]+)') | first | default('N/A') }}"
+          mirror_groups: "{{ item | regex_findall('Mirror Group\\s+\\d+:\\s*\\n\\s*([^\\n]+)') | list | default([]) | join(', ') }}"
+      when: hp_ld_blocks | length > 0
+
+    - name: Формирование списка логических дисков HP
+      ansible.builtin.set_fact:
+        logical_disks: "{{ hp_logical_disks_parsed | default([]) }}"
+
+    - name: Формирование информации о дисках (HP RAID)
+      ansible.builtin.set_fact:
+        disks_info:
+          raid:
+            present: true
+            type: "hp"
+            controller:
+              model: "{{ raid_controller_model | default('N/A') }}"
+              slot: "{{ raid_controller_slot | default('N/A') }}"
+              serial: "{{ raid_controller_serial | default('N/A') }}"
+          physical_disks:
+            count: "{{ physical_disks | default([]) | length }}"
+            list: "{{ physical_disks | default([]) }}"
+          logical_disks:
+            count: "{{ logical_disks | default([]) | length }}"
+            list: "{{ logical_disks | default([]) }}"
+
+  when: raid_present and raid_type == "hp"
+
+# ============================================
+# 3. ВЕТКА: ЕСТЬ RAID КОНТРОЛЛЕР (DELL/LSI/MegaRAID)
+# ============================================
+- block:
+    - name: "==> РАЗДЕЛ: DELL PERC / LSI MEGARAID =="
+      ansible.builtin.debug:
+        msg: "Обнаружен Dell PERC или LSI MegaRAID контроллер"
+
+    - name: Проверка наличия megacli
+      ansible.builtin.command:
+        cmd: which megacli
+      register: megacli_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: Проверка наличия storcli
+      ansible.builtin.command:
+        cmd: which storcli
+      register: storcli_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: Установка переменной с CLI
+      ansible.builtin.set_fact:
+        raid_cli: "{{ 'megacli' if megacli_check.rc == 0 else 'storcli' if storcli_check.rc == 0 else '' }}"
+
+    - name: Получение информации о MegaRAID контроллере
+      ansible.builtin.shell:
+        cmd: |
+          if command -v megacli >/dev/null 2>&1; then
+            megacli -adpallinfo -aALL 2>/dev/null | grep -E "Product Name|Serial No|FW Version|Controller Number" | head -10
+          elif command -v storcli >/dev/null 2>&1; then
+            storcli /c0 show 2>/dev/null | grep -E "Controller|Product Name|Serial Number|Firmware Version" | head -10
+          fi
+      register: generic_controller_detail
+      changed_when: false
+      ignore_errors: true
+      when: raid_cli != ""
+
+    - name: Парсинг информации о контроллере
+      ansible.builtin.set_fact:
+        raid_controller_model: "{{ generic_controller_detail.stdout | regex_findall('Product Name\\s+:\\s+(.+)') | first | default('N/A') }}"
+        raid_controller_serial: "{{ generic_controller_detail.stdout | regex_findall('Serial No\\s+:\\s+(.+)') | first | default('N/A') }}"
+        raid_controller_firmware: "{{ generic_controller_detail.stdout | regex_findall('FW Version\\s+:\\s+(.+)') | first | default('N/A') }}"
+
+    - name: Получение физических дисков MegaRAID
+      ansible.builtin.shell:
+        cmd: |
+          if command -v megacli >/dev/null 2>&1; then
+            megacli -pdlist -aALL 2>/dev/null | grep -E "Enclosure Device ID|Slot Number|Raw Size|Firmware state|Model|Firmware|Drive Type" | grep -v "Not" | sed 's/^[ \t]*//'
+          elif command -v storcli >/dev/null 2>&1; then
+            storcli /c0 show 2>/dev/null | grep -E "PD|Drive|Size|Model|State|Type" | sed 's/^[ \t]*//'
+          fi
+      register: generic_physical_raw
+      changed_when: false
+      ignore_errors: true
+      when: raid_cli != ""
+
+    - name: Парсинг физических дисков MegaRAID
+      ansible.builtin.set_fact:
+        physical_disks: "{{ physical_disks | default([]) + [generic_physical_disk] }}"
+      loop: "{{ generic_physical_raw.stdout_lines | default([]) | batch(5) | list }}"
+      vars:
+        generic_physical_disk:
+          id: "Slot {{ item | regex_findall('Slot Number:\\s+(\\d+)') | first | default('N/A') }}"
+          enclosure: "{{ item | regex_findall('Enclosure Device ID:\\s+(\\d+)') | first | default('N/A') }}"
+          size: "{{ item | regex_findall('Raw Size:\\s+(\\S+)') | first | default('N/A') }}"
+          model: "{{ item | regex_findall('Model:\\s+(\\S+)') | first | default('N/A') }}"
+          firmware: "{{ item | regex_findall('Firmware\\s+(\\S+)') | first | default('N/A') }}"
+          status: "{{ item | regex_findall('Firmware state:\\s+(\\S+)') | first | default('N/A') }}"
+          drive_type: "{{ item | regex_findall('Drive Type\\s+\\S+\\s+(\\S+)') | first | default('N/A') }}"
+      when: generic_physical_raw.stdout | length > 0
+
+    - name: Получение логических дисков MegaRAID
+      ansible.builtin.shell:
+        cmd: |
+          if command -v megacli >/dev/null 2>&1; then
+            megacli -ldinfo -lall -aALL 2>/dev/null | grep -E "RAID|Size|State|Number Of Drives" | sed 's/^[ \t]*//'
+          elif command -v storcli >/dev/null 2>&1; then
+            storcli /c0 show 2>/dev/null | grep -E "VD|Size|RAID|State|Drives" | sed 's/^[ \t]*//'
+          fi
+      register: generic_logical_raw
+      changed_when: false
+      ignore_errors: true
+      when: raid_cli != ""
+
+    - name: Парсинг логических дисков MegaRAID
+      ansible.builtin.set_fact:
+        logical_disks: "{{ logical_disks | default([]) + [generic_logical_disk] }}"
+      loop: "{{ generic_logical_raw.stdout_lines | default([]) | batch(3) | list }}"
+      vars:
+        generic_logical_disk:
+          id: "{{ item | regex_findall('(?:RAID|VD)\\s+(\\d+)') | first | default('N/A') }}"
+          size: "{{ item | regex_findall('Size\\s+\\S+\\s+(\\S+)') | first | default('N/A') }}"
+          raid: "{{ item | regex_findall('RAID\\s+(\\d+)') | first | default('N/A') }}"
+          status: "{{ item | regex_findall('State\\s+\\S+\\s+(\\S+)') | first | default('N/A') }}"
+          disk_count: "{{ item | regex_findall('Number Of Drives\\s+:\\s+(\\d+)') | first | default('N/A') }}"
+      when: generic_logical_raw.stdout | length > 0
+
+    - name: Формирование информации о дисках (MegaRAID)
+      ansible.builtin.set_fact:
+        disks_info:
+          raid:
+            present: true
+            type: "{{ raid_type }}"
+            controller:
+              model: "{{ raid_controller_model | default('N/A') }}"
+              serial: "{{ raid_controller_serial | default('N/A') }}"
+              firmware: "{{ raid_controller_firmware | default('N/A') }}"
+          physical_disks:
+            count: "{{ physical_disks | default([]) | length }}"
+            list: "{{ physical_disks | default([]) }}"
+          logical_disks:
+            count: "{{ logical_disks | default([]) | length }}"
+            list: "{{ logical_disks | default([]) }}"
+
+  when: raid_present and (raid_type == "dell" or raid_type == "lsi" or raid_type == "adaptec")
+
+# ============================================
+# 4. ВЕТКА: НЕТ RAID КОНТРОЛЛЕРА
+# ============================================
+- block:
+    - name: "==> РАЗДЕЛ: ОБЫЧНЫЕ ДИСКИ (без RAID) =="
+      ansible.builtin.debug:
+        msg: "RAID контроллер не обнаружен"
+
+    - name: Получение списка дисков
+      ansible.builtin.shell:
+        cmd: lsblk -d -o NAME,TYPE -n 2>/dev/null | grep -E "disk|nvme" | awk '{print $1}'
+      register: disk_devices
+      changed_when: false
+      ignore_errors: true
+
+    - name: Сбор информации о дисках через smartctl
+      ansible.builtin.shell:
+        cmd: |
+          smartctl -i /dev/{{ item }} 2>/dev/null | grep -E "Device Model|Serial Number|User Capacity|Firmware Version|Rotation Rate|SATA Version" | sed 's/^[ \t]*//'
+      register: smartctl_info
+      loop: "{{ disk_devices.stdout_lines | default([]) }}"
+      changed_when: false
+      ignore_errors: true
+      when: disk_devices.stdout_lines | length > 0
+
+    - name: Парсинг информации о дисках
+      ansible.builtin.set_fact:
+        no_raid_disks: "{{ no_raid_disks | default([]) + [no_raid_disk] }}"
+      loop: "{{ smartctl_info.results | default([]) }}"
+      vars:
+        no_raid_disk:
+          device: "/dev/{{ item.item }}"
+          model: "{{ (item.stdout | regex_findall('Device Model:\\s*(.+)') | first) | default('N/A') }}"
+          serial: "{{ (item.stdout | regex_findall('Serial Number:\\s*(.+)') | first) | default('N/A') }}"
+          size: "{{ (item.stdout | regex_findall('User Capacity:\\s*(.+)') | first) | default('N/A') }}"
+          firmware: "{{ (item.stdout | regex_findall('Firmware Version:\\s*(.+)') | first) | default('N/A') }}"
+          type: "{{ 'SSD' if item.stdout | regex_search('Rotation Rate.*Solid State') else 'HDD' if item.stdout | regex_search('Rotation Rate') else 'Unknown' }}"
+      when: smartctl_info.results | length > 0
+
+    - name: Формирование информации о дисках (без RAID)
+      ansible.builtin.set_fact:
+        disks_info:
+          raid:
+            present: false
+            type: "none"
+            controller: {}
+          physical_disks:
+            count: "{{ no_raid_disks | default([]) | length }}"
+            list: "{{ no_raid_disks | default([]) }}"
+          logical_disks:
+            count: 0
+            list: []
+
+  when: not raid_present
+
+# ============================================
+# 5. ВЫВОД РЕЗУЛЬТАТОВ
+# ============================================
+- name: Вывод информации о дисках
+  ansible.builtin.debug:
+    msg:
+      - "=== ДИСКИ ==="
+      - "RAID: {{ 'Да' if disks_info.raid.present else 'Нет' }}"
+      - "Тип RAID: {{ disks_info.raid.type | default('N/A') }}"
+      - "Модель контроллера: {{ disks_info.raid.controller.model | default('N/A') }}"
+      - "Слот контроллера: {{ disks_info.raid.controller.slot | default('N/A') }}"
+      - "Серийный номер: {{ disks_info.raid.controller.serial | default('N/A') }}"
+      - "Прошивка: {{ disks_info.raid.controller.firmware | default('N/A') }}"
+      - ""
+      - "Физические диски ({{ disks_info.physical_disks.count }}):"
+      - "{{ disks_info.physical_disks.list | default([]) | to_nice_yaml }}"
+      - ""
+      - "Логические диски (RAID массивы) ({{ disks_info.logical_disks.count }}):"
+      - "{{ disks_info.logical_disks.list | default([]) | to_nice_yaml }}"

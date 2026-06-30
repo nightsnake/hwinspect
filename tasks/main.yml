@@ -1,0 +1,119 @@
+---
+# Установка необходимых пакетов
+- name: Установка пакетов (Debian/Ubuntu)
+  ansible.builtin.apt:
+    name:
+      - dmidecode
+      - lshw
+      - smartmontools
+      - pciutils
+      - ipmitool
+      - lsb-release
+      - sg3-utils
+    state: present
+    update_cache: true
+  when: ansible_os_family == "Debian"
+  ignore_errors: true
+
+- name: Установка пакетов (RedHat/CentOS)
+  ansible.builtin.yum:
+    name:
+      - dmidecode
+      - lshw
+      - smartmontools
+      - pciutils
+      - ipmitool
+      - redhat-lsb-core
+      - sg3_utils
+    state: present
+  when: ansible_os_family == "RedHat"
+  ignore_errors: true
+
+- name: Установка утилит для RAID (HP)
+  ansible.builtin.shell:
+    cmd: |
+      if grep -qi "Debian\|Ubuntu" /etc/os-release; then
+        apt-get install -y ssacli 2>/dev/null || echo "ssacli not available"
+      elif grep -qi "RedHat\|CentOS" /etc/os-release; then
+        yum install -y ssacli 2>/dev/null || echo "ssacli not available"
+      fi
+  changed_when: false
+  ignore_errors: true
+
+- name: Установка утилит для RAID (MegaRAID)
+  ansible.builtin.shell:
+    cmd: |
+      if grep -qi "Debian\|Ubuntu" /etc/os-release; then
+        apt-get install -y megacli 2>/dev/null || echo "megacli not available"
+      elif grep -qi "RedHat\|CentOS" /etc/os-release; then
+        yum install -y megacli 2>/dev/null || echo "megacli not available"
+      fi
+  changed_when: false
+  ignore_errors: true
+
+# Сбор информации по компонентам
+- name: Сбор информации о BIOS
+  ansible.builtin.import_tasks: bios.yml
+
+- name: Сбор информации о процессоре
+  ansible.builtin.import_tasks: cpu.yml
+
+- name: Сбор информации о памяти
+  ansible.builtin.import_tasks: ram.yml
+
+- name: Сбор информации о дисках и RAID
+  ansible.builtin.import_tasks: disk.yml
+
+- name: Сбор информации о материнской плате
+  ansible.builtin.import_tasks: motherboard.yml
+
+- name: Сбор информации через IPMI
+  ansible.builtin.import_tasks: ipmi.yml
+
+# Сохранение результатов
+- name: Сохранение всех фактов в JSON
+  ansible.builtin.copy:
+    content: |
+      {
+        "bios": {{ bios_info | default({}) | to_json }},
+        "cpu": {{ cpu_info | default({}) | to_json }},
+        "ram": {{ ram_info | default({}) | to_json }},
+        "disks": {{ disks_info | default({}) | to_json }},
+        "motherboard": {{ motherboard_info | default({}) | to_json }},
+        "ipmi": {{ ipmi_info | default({}) | to_json }}
+      }
+    dest: "/tmp/hardware_facts_{{ ansible_hostname }}.json"
+    mode: '0644'
+
+- name: Сбор JSON на управляющую машину
+  ansible.builtin.fetch:
+    src: "/tmp/hardware_facts_{{ ansible_hostname }}.json"
+    dest: "./collected_hardware_facts/"
+    flat: true
+  when: inventory_hostname in ansible_play_hosts
+
+- name: Вывод результатов
+  ansible.builtin.debug:
+    msg:
+      - "=== СИСТЕМА ==="
+      - "Производитель: {{ system_manufacturer | default('N/A') }}"
+      - "Модель: {{ system_product | default('N/A') }}"
+      - "Серийный номер: {{ system_serial | default('N/A') }}"
+      - ""
+      - "=== BIOS ==="
+      - "{{ bios_info | default({}) | to_nice_yaml }}"
+      - ""
+      - "=== ПРОЦЕССОР ==="
+      - "{{ cpu_info | default({}) | to_nice_yaml }}"
+      - ""
+      - "=== ОПЕРАТИВНАЯ ПАМЯТЬ ==="
+      - "{{ ram_info | default({}) | to_nice_yaml }}"
+      - ""
+      - "=== ДИСКИ ==="
+      - "{{ disks_info | default({}) | to_nice_yaml }}"
+      - ""
+      - "=== МАТЕРИНСКАЯ ПЛАТА ==="
+      - "{{ motherboard_info | default({}) | to_nice_yaml }}"
+      - ""
+      - "=== IPMI ==="
+      - "{{ ipmi_info | default({}) | to_nice_yaml }}"

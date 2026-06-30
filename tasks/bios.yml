@@ -1,0 +1,34 @@
+---
+- name: Информация о BIOS
+  ansible.builtin.shell:
+    cmd: dmidecode -t bios 2>/dev/null | grep -E "Vendor|Version|Release Date|ROM Size" | sed 's/^[ \t]*//'
+  register: dmidecode_bios
+  changed_when: false
+  ignore_errors: true
+
+- name: Информация о системе
+  ansible.builtin.shell:
+    cmd: dmidecode -t system 2>/dev/null | grep -E "Manufacturer|Product Name|Version|Serial Number|UUID" | sed 's/^[ \t]*//'
+  register: dmidecode_system
+  changed_when: false
+  ignore_errors: true
+
+- name: Парсинг BIOS и системы
+  ansible.builtin.set_fact:
+    bios_info:
+      vendor: "{{ (dmidecode_bios.stdout | regex_findall('Vendor:\\s*(.+)') | first) | default('N/A') }}"
+      version: "{{ (dmidecode_bios.stdout | regex_findall('Version:\\s*(.+)') | first) | default('N/A') }}"
+      release_date: "{{ (dmidecode_bios.stdout | regex_findall('Release Date:\\s*(.+)') | first) | default('N/A') }}"
+      rom_size: "{{ (dmidecode_bios.stdout | regex_findall('ROM Size:\\s*(.+)') | first) | default('N/A') }}"
+    system_info:
+      manufacturer: "{{ (dmidecode_system.stdout | regex_findall('Manufacturer:\\s*(.+)') | first) | default('N/A') }}"
+      product: "{{ (dmidecode_system.stdout | regex_findall('Product Name:\\s*(.+)') | first) | default('N/A') }}"
+      version: "{{ (dmidecode_system.stdout | regex_findall('Version:\\s*(.+)') | first) | default('N/A') }}"
+      serial: "{{ (dmidecode_system.stdout | regex_findall('Serial Number:\\s*(.+)') | first) | default('N/A') }}"
+      uuid: "{{ (dmidecode_system.stdout | regex_findall('UUID:\\s*(.+)') | first) | default('N/A') }}"
+
+- name: Добавление system_info в глобальные переменные
+  ansible.builtin.set_fact:
+    system_manufacturer: "{{ system_info.manufacturer }}"
+    system_product: "{{ system_info.product }}"
+    system_serial: "{{ system_info.serial }}"

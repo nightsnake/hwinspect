@@ -1,0 +1,17 @@
+---
+- name: Информация о CPU через dmidecode
+  ansible.builtin.shell:
+    cmd: dmidecode -t processor 2>/dev/null | grep -E "Manufacturer|Version|Max Speed|Core Count|Thread Count" | sed 's/^[ \t]*//'
+  register: dmidecode_cpu
+  changed_when: false
+  ignore_errors: true
+
+- name: Парсинг CPU
+  ansible.builtin.set_fact:
+    cpu_info:
+      count: "{{ ansible_processor_count | default('N/A') }}"
+      cores: "{{ (dmidecode_cpu.stdout | regex_findall('Core Count:\\s*(.+)') | first) | default(ansible_processor_cores | default('N/A')) }}"
+      threads: "{{ (dmidecode_cpu.stdout | regex_findall('Thread Count:\\s*(.+)') | first) | default('N/A') }}"
+      model: "{{ (dmidecode_cpu.stdout | regex_findall('Version:\\s*(.+)') | first) | default('N/A') }}"
+      manufacturer: "{{ (dmidecode_cpu.stdout | regex_findall('Manufacturer:\\s*(.+)') | first) | default('N/A') }}"
+      max_speed: "{{ (dmidecode_cpu.stdout | regex_findall('Max Speed:\\s*(.+)') | first) | default('N/A') }}"
